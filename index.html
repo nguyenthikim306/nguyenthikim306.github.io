@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Download Proxy</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      font: 16px/1.6 system-ui, sans-serif;
+      max-width: 640px;
+      margin: 12vh auto;
+      padding: 0 20px;
+      background: #0d1117;
+      color: #e6edf3;
+    }
+    form { display: flex; gap: 8px; margin: 24px 0 8px; flex-wrap: wrap; }
+    input {
+      flex: 1;
+      min-width: 240px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: 1px solid #30363d;
+      background: #161b22;
+      color: inherit;
+    }
+    button {
+      padding: 10px 18px;
+      border-radius: 8px;
+      border: 1px solid #30363d;
+      background: #21262d;
+      color: inherit;
+      cursor: pointer;
+    }
+    button:hover { background: #30363d; }
+    progress { width: 100%; height: 8px; margin-top: 8px; accent-color: #58a6ff; }
+    #status { min-height: 1.6em; color: #8b949e; }
+    .note { color: #8b949e; font-size: 0.85em; margin-top: 40px; }
+    code { background: #161b22; padding: 2px 6px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>Download Proxy</h1>
+  <p>Files are fetched through this site's service worker
+     (<code>&lt;scope&gt;download/&lt;encoded-url&gt;</code>) and delivered
+     with a <code>Content-Disposition: attachment</code> header.</p>
+
+  <form id="f">
+    <input id="url" type="url" required
+           placeholder="https://raw.githubusercontent.com/user/repo/main/file.zip">
+    <button type="submit">Download</button>
+    <button type="button" id="progressBtn" title="Fetch in-page with a progress bar">+ progress</button>
+  </form>
+  <progress id="bar" value="0" max="100" hidden></progress>
+  <p id="status"></p>
+
+  <p class="note">
+    Service worker: <span id="sw">registering…</span><br>
+    Note: the upstream server must send CORS headers (e.g. <code>access-control-allow-origin: *</code> —
+    raw.githubusercontent.com does), because the browser fetch obeys CORS even inside a worker.
+  </p>
+
+<script>
+  // '/' for username.github.io, '/repo-name/' for project pages.
+  const BASE = location.pathname.replace(/[^/]*$/, '');
+  const $ = (id) => document.getElementById(id);
+  const fmt = (n) =>
+    n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB'
+    : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB'
+    : Math.round(n / 1e3) + ' KB';
+
+  navigator.serviceWorker.register(BASE + 'sw.js')
+    .then(() => { $('sw').textContent = 'active'; })
+    .catch((err) => { $('sw').textContent = 'failed: ' + err.message; });
+
+  navigator.serviceWorker.addEventListener('message', (event) => {
+    const { type, received, total } = event.data;
+    if (type !== 'progress' && type !== 'done') return;
+    $('bar').hidden = false;
+    if (total) $('bar').max = total;
+    $('bar').value = received;
+    $('status').textContent = total
+      ? `${fmt(received)} / ${fmt(total)} (${Math.round(received / total * 100)}%)`
+      : `${fmt(received)} received`;
+  });
+
+  // Native path: navigate to the proxy URL — browser download UI takes over.
+  $('f').addEventListener('submit', (event) => {
+    event.preventDefault();
+    location.href = BASE + 'download/' + encodeURIComponent($('url').value.trim());
+  });
+
+  // In-page path: fetch + SW progress messages, then save as a blob.
+  $('progressBtn').addEventListener('click', async () => {
+    const url = $('url').value.trim();
+    if (!url) return $('url').reportValidity();
+    $('bar').hidden = false;
+    $('bar').value = 0;
+    $('status').textContent = 'fetching…';
+    try {
+      const resp = await fetch(BASE + 'download/' + encodeURIComponent(url));
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const name =
+        (resp.headers.get('Content-Disposition') || '').match(/filename="?([^";]+)"?/)?.[1]
+        || 'download';
+      const blob = await resp.blob(); // buffers in memory — demo only, not for multi-GB files
+      const a = Object.assign(document.createElement('a'), {
+        href: URL.createObjectURL(blob),
+        download: name,
+      });
+      a.click();
+      URL.revokeObjectURL(a.href);
+      $('status').textContent = `saved ${name} (${fmt(blob.size)})`;
+    } catch (err) {
+      $('status').textContent = 'error: ' + err.message;
+    }
+  });
+</script>
+</body>
+</html>
