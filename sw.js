@@ -1,88 +1,58 @@
-// Proxy-pass service worker.
-// Intercepts GET <scope>download/<encoded-target-url> and streams the target
-// file through, forcing it to save as an attachment. Everything else passes
-// through untouched.
+// Proxy-pass service worker. Every request except the landing page and this
+// script is forwarded to the origin, and the origin's response is returned
+// as-is. No redirects: a download either flows through the worker or fails
+// with an error response.
+//
+// Only CORS-safelisted headers are forwarded so every request stays "simple"
+// and the browser never sends an OPTIONS preflight (X-Forwarded-* were
+// dropped for this reason).
+
+const ORIGIN_HOST = 'mythic-7-dawn.club';
+
+const PASS_THROUGH = ['accept', 'accept-language', 'range', 'if-none-match', 'if-modified-since'];
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 
 self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   if (url.origin !== location.origin) return;
 
   // Works at both "/" (user site) and "/repo-name/" (project site) scopes.
-  const prefix = new URL(self.registration.scope).pathname + 'download/';
-  if (!url.pathname.startsWith(prefix)) return;
+  const base = new URL(self.registration.scope).pathname;
+  const local =
+    url.pathname === base ||
+    url.pathname === base + 'index.html' ||
+    url.pathname === base + 'sw.js';
+  if (local) return;
 
-  let target;
-  try {
-    target = new URL(decodeURIComponent(url.pathname.slice(prefix.length)));
-  } catch {
-    event.respondWith(text(400, 'Invalid target URL'));
-    return;
-  }
-  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
-    event.respondWith(text(400, 'Only http(s) targets are allowed'));
-    return;
-  }
-
-  event.respondWith(proxy(event, target));
+  event.respondWith(proxy(event.request, url));
 });
 
-async function proxy(event, target) {
-  // Forward only what matters for caching/resumability.
-  const headers = {};
-  for (const h of ['range', 'if-none-match', 'if-modified-since']) {
-    if (event.request.headers.has(h)) headers[h] = event.request.headers.get(h);
+async function proxy(request, url) {
+  const headers = new Headers();
+  for (const name of PASS_THROUGH) {
+    if (request.headers.has(name)) headers.set(name, request.headers.get(name));
   }
 
-  let upstream;
+  const originUrl = new URL(url);
+  originUrl.hostname = ORIGIN_HOST;
+  originUrl.protocol = 'https:';
+
+  const init = { method: request.method, headers, credentials: 'omit' };
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    init.body = request.body;
+    init.duplex = 'half';
+  }
+
   try {
-    upstream = await fetch(target.href, { headers, credentials: 'omit' });
+    // The origin answers with access-control-allow-origin, so this returns
+    // the origin's response — status, headers and body — as-is.
+    return await fetch(originUrl.href, init);
   } catch (err) {
-    return text(502, `Upstream fetch failed (offline, DNS, or missing CORS headers): ${err.message}`);
+    return new Response(`Proxy fetch failed: ${err.message}`, {
+      status: 502,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
   }
-  if (!upstream.ok && upstream.status !== 206) {
-    return text(upstream.status, `Upstream responded ${upstream.status}`);
-  }
-
-  const name = decodeURIComponent(target.pathname.split('/').pop() || 'download').replace(/"/g, '');
-  const out = new Headers(upstream.headers);
-  out.set('Content-Disposition', `attachment; filename="${name}"`);
-  out.set('X-Proxied-By', 'service-worker');
-
-  const body = trackProgress(upstream, event.clientId, Number(out.get('Content-Length')) || 0);
-  return new Response(body, { status: upstream.status, headers: out });
-}
-
-// Stream upstream bytes through a counting TransformStream, posting progress
-// to the requesting page (throttled to ~1 message per MB).
-function trackProgress(upstream, clientId, total) {
-  let received = 0;
-  let lastReported = 0;
-  return upstream.body.pipeThrough(new TransformStream({
-    transform(chunk, controller) {
-      received += chunk.byteLength;
-      if (clientId && received - lastReported >= 1e6) {
-        lastReported = received;
-        post(clientId, { type: 'progress', received, total });
-      }
-      controller.enqueue(chunk);
-    },
-    flush() {
-      if (clientId) post(clientId, { type: 'done', received, total });
-    },
-  }));
-}
-
-function post(id, msg) {
-  self.clients.get(id).then((client) => client && client.postMessage(msg));
-}
-
-function text(status, message) {
-  return new Response(message, {
-    status,
-    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-  });
 }
